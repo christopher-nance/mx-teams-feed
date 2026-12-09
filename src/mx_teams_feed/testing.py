@@ -14,6 +14,7 @@ from typing import Any
 from .errors import CredentialsRejected, NotFound, ReconnectRequired
 from .events import MxEvent
 from .graph import PostedMessage, image_tags
+from .maintainx import LINKED_REQUEST_STATUSES, OPEN_WORK_ORDER_STATUSES, WorkOrderListing
 from .models import DEAD, DONE, LEASED, PENDING, ChannelTarget, PostRecord, QueuedEvent
 from .ports import HttpResponse
 
@@ -122,6 +123,7 @@ class FakeMaintainX:
         self.subscriptions: dict[int, dict[str, Any]] = {}
         self.missing_files: set[str] = set()  # download() raises NotFound for these URLs
         self.reject_credentials = False  # every API call raises CredentialsRejected (bad key)
+        self.truncate_work_order_listing = False  # list_work_orders reports the page cap hit
         self.calls: list[tuple[str, Any]] = []
 
     def get_work_request(self, request_id: int) -> dict[str, Any]:
@@ -143,33 +145,39 @@ class FakeMaintainX:
     def find_request_for_work_order(
         self, work_order_id: int, location_id: int | None = None
     ) -> dict[str, Any] | None:
-        """Like the client: an APPROVED request whose workOrderId matches. A request stored
-        without a locationId matches any location filter."""
+        """Like the client: an APPROVED or DONE request whose workOrderId matches. Like the
+        server's locations filter, a request stored without a locationId never matches a
+        location."""
         self.calls.append(("find_request_for_work_order", (work_order_id, location_id)))
         self._check_credentials()
         for request in self.work_requests.values():
-            if request.get("requestStatus") != "APPROVED":
+            if request.get("requestStatus") not in LINKED_REQUEST_STATUSES:
                 continue
-            if location_id is not None and request.get("locationId") not in (None, location_id):
+            if location_id is not None and request.get("locationId") != location_id:
                 continue
             if str(request.get("workOrderId")) == str(work_order_id):
                 return copy.deepcopy(request)
         return None
 
     def list_work_orders(
-        self, created_after: datetime, limit: int = 100, max_pages: int = 10
-    ) -> list[dict[str, Any]]:
-        """Work orders whose createdAt is at or after `created_after`; like the server's
-        createdAt[gte] filter, one without a createdAt never matches."""
+        self, created_after: datetime, limit: int = 200, max_pages: int = 10
+    ) -> WorkOrderListing:
+        """Like the client: open work orders whose createdAt is at or after `created_after`,
+        newest first; one without a createdAt never matches. `truncated` follows
+        `truncate_work_order_listing`."""
         self.calls.append(("list_work_orders", created_after))
         self._check_credentials()
         matches = [
             wo
             for wo in self.work_orders.values()
             if wo.get("createdAt")
+            and (wo.get("status") or "OPEN") in OPEN_WORK_ORDER_STATUSES
             and datetime.fromisoformat(wo["createdAt"].replace("Z", "+00:00")) >= created_after
         ]
-        return copy.deepcopy(matches)
+        matches.sort(key=lambda wo: wo["createdAt"], reverse=True)
+        listing = WorkOrderListing(copy.deepcopy(matches))
+        listing.truncated = self.truncate_work_order_listing
+        return listing
 
     def get_subscription(self, subscription_id: int) -> dict[str, Any] | None:
         self.calls.append(("get_subscription", subscription_id))

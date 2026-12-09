@@ -137,9 +137,12 @@ them to `reconcile(subscription_ids=…)` so a silently deleted subscription rai
   behind) instead of risking "Done" for a cancellation; the nightly refresh catches up if the
   status event never comes.
 - **Directly created work orders are posted too.** A `NEW_WORK_ORDER` for a work order that has
-  no requester and no approved request pointing at it gets its own root post (no "Requested by"
-  line; the work order's own photos). Preventive (`type: PREVENTIVE`) and recurring
-  (`recurrenceInfo`) work orders are never posted. A work order made from a request is left to
+  no requester and no approved or done request pointing at it gets its own root post (no
+  "Requested by" line; the work order's own photos). Preventive (`type: PREVENTIVE`) and
+  recurring (`recurrenceInfo`) work orders (`ignored:scheduled`), inventory cycle counts
+  (`ignored:cycle count`) and sub-work orders (`parentId`; `ignored:sub work order`) are never
+  posted. The request lookup is scoped to the work order's location and capped at 10 pages, so
+  a host that must keep some work orders out should not rely on it alone: use `direct_filter`. A work order made from a request is left to
   the approval event, which posts it with the requester and the request's photos; both paths
   claim by work order id, so whichever runs second answers `duplicate`. Hosts can skip more
   with `FeedEngine(direct_filter=…)`: it gets the raw work order and returns a reason to skip
@@ -149,8 +152,8 @@ them to `reconcile(subscription_ids=…)` so a silently deleted subscription rai
 - **Nightly `reconcile()`** keeps the refresh token warm, checks the subscriptions, reports
   work orders stuck unposted, backfills open approved requests and open, unscheduled directly created
   work orders from the last 7 days that have no post (lost webhooks, newly enabled sites — never
-  older history; a failure to list work orders is reported as an issue) and re-checks open posts for
-  missed changes.
+  older history; it lists open work orders newest first, and a failure to list them, or a listing
+  cut short by the page cap, is reported as an issue) and re-checks open posts for missed changes.
 - **No personal data stored or logged beyond what the post shows.** Inbox rows keep only ids and
   statuses — no payload bodies, emails or file URLs. Logs carry ids only.
 - **Webhooks must carry the body signature.** The URI-only signature is refused (it doesn't

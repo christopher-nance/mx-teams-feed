@@ -2,9 +2,10 @@
 
 A root post is created for each work order that comes from an approved work request, and for
 each work order created directly in MaintainX that isn't scheduled (preventive or recurring)
-work. Run `run_once()` on a short interval from exactly one worker process, and `reconcile()` once
-a night. Each reply is recorded on the post record (by the change it announces) before the
-next write, so an event retried after a partial failure doesn't repeat what it already sent.
+work, an inventory cycle count or a sub-work order. Run `run_once()` on a short interval from
+exactly one worker process, and `reconcile()` once a night. Each reply is recorded on the post
+record (by the change it announces) before the next write, so an event retried after a partial
+failure doesn't repeat what it already sent.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ class MaintainXApi(Protocol):
         self, work_order_id: int, location_id: int | None
     ) -> dict[str, Any] | None: ...
     def list_work_orders(
-        self, created_after: datetime, limit: int = 100, max_pages: int = 10
+        self, created_after: datetime, limit: int = 200, max_pages: int = 10
     ) -> list[dict[str, Any]]: ...
     def get_subscription(self, subscription_id: int) -> dict[str, Any] | None: ...
     def download(self, presigned_url: str) -> tuple[bytes, str]: ...
@@ -304,8 +305,9 @@ class FeedEngine:
             work_order = self._mx.get_work_order(work_order_id)
         except NotFound:
             return self._abandon(record, "ignored:work order gone")
-        if _is_scheduled(work_order):
-            return self._abandon(record, "ignored:scheduled")
+        skip = _not_direct_work(work_order)
+        if skip:
+            return self._abandon(record, f"ignored:{skip}")
         # The approval event (or the nightly request backfill) owns a request's work order: it
         # posts it with the requester and the request's photos. An earlier direct claim is left
         # in place, not abandoned: the approval path adopts a "creating" claim and posts it,
@@ -666,6 +668,11 @@ class FeedEngine:
                 f"Couldn't list recent MaintainX work orders to backfill: {_describe(exc)}"
             )
             return 0
+        if getattr(recent, "truncated", False):
+            report.issues.append(
+                f"Direct work order backfill stopped at {len(recent)} work orders (the page "
+                "cap); older ones created in the window were not checked"
+            )
         enqueued = 0
         for work_order in recent:
             if work_order.get("id") is None or not _after(work_order.get("createdAt"), since):
@@ -674,7 +681,7 @@ class FeedEngine:
             if (
                 work_order_id in from_requests
                 or work_order.get("requesterId")
-                or _is_scheduled(work_order)
+                or _not_direct_work(work_order)
                 or (work_order.get("status") or "OPEN") in TERMINAL_STATUSES
             ):
                 continue
@@ -758,9 +765,17 @@ class FeedEngine:
         record.version = expected + 1
 
 
-def _is_scheduled(work_order: dict[str, Any]) -> bool:
-    """Preventive maintenance and recurring work orders are never posted."""
-    return work_order.get("type") == "PREVENTIVE" or bool(work_order.get("recurrenceInfo"))
+def _not_direct_work(work_order: dict[str, Any]) -> str | None:
+    """Why a work order is never posted as a direct one, or None. Preventive maintenance and
+    recurring work are scheduled; an inventory cycle count is not maintenance; a sub-work order
+    belongs to its parent's post (and a request's work order links only the parent)."""
+    if work_order.get("type") == "PREVENTIVE" or work_order.get("recurrenceInfo"):
+        return "scheduled"
+    if work_order.get("type") == "CYCLE_COUNT":
+        return "cycle count"
+    if work_order.get("parentId"):
+        return "sub work order"
+    return None
 
 
 def _definitely_not_written(exc: Exception) -> bool:

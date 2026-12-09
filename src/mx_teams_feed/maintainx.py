@@ -16,6 +16,16 @@ DEFAULT_BASE_URL = "https://api.getmaintainx.com/v1"
 # MaintainX allows 100 requests per 60 s per token; stay under it so the portal's own
 # MaintainX traffic (UTrack pages) keeps some headroom.
 DEFAULT_REQUESTS_PER_MINUTE = 60
+# Request statuses that can carry the work order a request became.
+LINKED_REQUEST_STATUSES = ("APPROVED", "DONE")
+# Work order statuses the nightly direct backfill asks for (the rest are history).
+OPEN_WORK_ORDER_STATUSES = ("OPEN", "IN_PROGRESS", "ON_HOLD")
+
+
+class WorkOrderListing(list):
+    """A list of work orders that also says whether the page cap cut it short."""
+
+    truncated: bool = False
 
 
 class MaintainXClient:
@@ -59,9 +69,10 @@ class MaintainXClient:
     def find_request_for_work_order(
         self, work_order_id: int, location_id: int | None = None, max_pages: int = 10
     ) -> dict[str, Any] | None:
-        """The approved work request that became this work order, or None. A work order has no
-        link back to its request; only the request's workOrderId links them."""
-        query: dict[str, Any] = {"statuses": ["APPROVED"], "limit": 100}
+        """The work request that became this work order, or None. A work order has no link
+        back to its request; only the request's workOrderId links them. Approved and done
+        requests both count: a request moves to DONE when its work order is completed."""
+        query: dict[str, Any] = {"statuses": list(LINKED_REQUEST_STATUSES), "limit": 200}
         if location_id is not None:
             query["locations"] = [location_id]
         for request in self._pages("/workrequests", "workRequests", query, max_pages):
@@ -71,17 +82,25 @@ class MaintainXClient:
         return None
 
     def list_work_orders(
-        self, created_after: datetime, limit: int = 100, max_pages: int = 10
-    ) -> list[dict[str, Any]]:
-        """Work orders created at or after `created_after` (any status)."""
+        self, created_after: datetime, limit: int = 200, max_pages: int = 10
+    ) -> WorkOrderListing:
+        """Open (not done, canceled or skipped) work orders created at or after
+        `created_after`, newest first, including ones with a future start date. When the page
+        cap stops the listing early the result's `truncated` is True."""
         if created_after.tzinfo is None:
             created_after = created_after.replace(tzinfo=UTC)
         since = created_after.astimezone(UTC).isoformat(timespec="seconds")
         query: dict[str, Any] = {
             "createdAt[gte]": since.replace("+00:00", "Z"),
+            "statuses": list(OPEN_WORK_ORDER_STATUSES),
+            "sort": "-createdAt",
+            "show_upcoming": "true",
             "limit": limit,
         }
-        return list(self._pages("/workorders", "workOrders", query, max_pages))
+        listing = WorkOrderListing()
+        pages = self._pages("/workorders", "workOrders", query, max_pages, listing)
+        listing.extend(pages)
+        return listing
 
     def get_subscription(self, subscription_id: int) -> dict[str, Any] | None:
         try:
@@ -115,9 +134,15 @@ class MaintainXClient:
     # --- plumbing ----------------------------------------------------------------------
 
     def _pages(
-        self, path: str, key: str, query: dict[str, Any], max_pages: int
+        self,
+        path: str,
+        key: str,
+        query: dict[str, Any],
+        max_pages: int,
+        listing: WorkOrderListing | None = None,
     ) -> Iterator[dict[str, Any]]:
-        """Yield a list endpoint's items page by page, following nextCursor."""
+        """Yield a list endpoint's items page by page, following nextCursor. When `listing` is
+        given, its `truncated` is set if a nextCursor is still pending after `max_pages`."""
         cursor = None
         for _ in range(max_pages):
             page = dict(query)
@@ -128,6 +153,8 @@ class MaintainXClient:
             cursor = data.get("nextCursor")
             if not cursor:
                 return
+        if listing is not None:
+            listing.truncated = True
 
     def _get(self, path: str, query: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._request("GET", path, query=query)

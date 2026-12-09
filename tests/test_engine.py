@@ -29,6 +29,7 @@ WORK_REQUEST = {
     "requestStatus": "APPROVED",
     "createdAt": "2026-10-30T19:00:00.000Z",
     "workOrderId": WO_ID,
+    "locationId": SPRINGFIELD,
     "creatorContactInfo": {"type": "EMAIL", "value": "jane.doe@example.com"},
     "thumbnail": {"url": f"{S3}/a.jpg?sig=1", "mimeType": "image/jpeg"},
     "attachments": [{"url": f"{S3}/b.jpg?sig=2", "mimeType": "image/jpeg"}],
@@ -859,6 +860,29 @@ class TestDirectWorkOrders:
         assert d.run().outcomes == ["ignored:scheduled"]
         assert d.graph.posts == []
 
+    def test_cycle_count_is_skipped(self, d):
+        d.mx.work_orders[DIRECT_ID]["type"] = "CYCLE_COUNT"
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:cycle count"]
+        assert d.graph.posts == [] and d.store.get_post(DIRECT_ID) is None
+
+    def test_sub_work_order_is_skipped(self, d):
+        d.mx.work_orders[DIRECT_ID]["parentId"] = WO_ID
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:sub work order"]
+        assert d.graph.posts == [] and d.store.get_post(DIRECT_ID) is None
+
+    def test_other_type_work_order_posts(self, d):
+        d.mx.work_orders[DIRECT_ID]["type"] = "OTHER"
+        _new_work_order(d)
+        assert d.run().outcomes == ["posted"]
+
+    def test_work_order_of_a_done_request_is_left_to_the_request(self, h):
+        h.mx.work_requests[WR_ID]["requestStatus"] = "DONE"
+        _new_work_order(h, WO_ID)
+        assert h.run().outcomes == ["ignored:from request"]
+        assert h.graph.posts == [] and h.post() is None
+
     def test_work_order_with_a_requester_is_left_to_the_approval(self, d):
         d.mx.work_orders[DIRECT_ID]["requesterId"] = 42
         _new_work_order(d)
@@ -1011,6 +1035,8 @@ class TestDirectBackfill:
             {"type": "PREVENTIVE"},
             {"recurrenceInfo": {"frequency": "DAILY"}},
             {"requesterId": 42},
+            {"type": "CYCLE_COUNT"},
+            {"parentId": 123},
             {"status": "DONE"},
             {"status": "CANCELED"},
             {"createdAt": "2026-09-01T00:00:00.000Z"},
@@ -1038,6 +1064,16 @@ class TestDirectBackfill:
         outcomes = d.run().outcomes
         assert "ignored:closed" in outcomes
         assert d.store.get_post(DIRECT_ID) is None
+
+    def test_a_truncated_listing_is_reported_and_what_was_listed_still_backfills(self, d):
+        d.mx.truncate_work_order_listing = True
+        report = d.engine.reconcile()
+        assert any("page cap" in issue for issue in report.issues)
+        assert f"backfill-wo:{DIRECT_ID}:2026-10-30" in d.store.events
+
+    def test_a_complete_listing_reports_no_truncation(self, d):
+        report = d.engine.reconcile()
+        assert not any("page cap" in issue for issue in report.issues)
 
     def test_a_listing_failure_is_reported_and_the_refresh_still_runs(self, d):
         _new_work_order(d)
