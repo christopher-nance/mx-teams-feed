@@ -106,6 +106,33 @@ class TestParseEvent:
         ).encode()
         assert events.parse_event(body).request_id == 9
 
+    def test_new_work_order_takes_the_top_level_work_order_id(self):
+        body = json.dumps(
+            {"eventType": "NEW_WORK_ORDER", "workOrderId": 700702, "orgId": 1}
+        ).encode()
+        event = events.parse_event(body)
+        assert event.event_type == events.NEW_WORK_ORDER
+        assert event.work_order_id == 700702
+
+    @pytest.mark.parametrize("nested", ["newWorkOrder", "workOrder"])
+    def test_new_work_order_falls_back_to_the_nested_id(self, nested):
+        body = json.dumps(
+            {
+                "eventType": "NEW_WORK_ORDER",
+                "orgId": 1,
+                nested: {"id": 700702, "description": "Requester contact information: j@x.com"},
+            }
+        ).encode()
+        event = events.parse_event(body)
+        assert event.work_order_id == 700702
+        assert "j@x.com" not in json.dumps(event.to_dict())
+
+    def test_top_level_work_order_id_wins_over_nested(self):
+        body = json.dumps(
+            {"eventType": "NEW_WORK_ORDER", "workOrderId": 1, "newWorkOrder": {"id": 2}}
+        ).encode()
+        assert events.parse_event(body).work_order_id == 1
+
     def test_work_order_status_change_fields(self):
         body = json.dumps(
             {
@@ -209,6 +236,13 @@ class TestReceiver:
         result = self._receiver(store).handle(body, self._headers(body), URL)
         assert (result.status, result.outcome) == (200, "ignored:type")
         assert store.events == {}
+
+    def test_new_work_order_is_queued(self):
+        store = MemoryStore()
+        body = _body(eventType="NEW_WORK_ORDER", workOrderId=700702)
+        result = self._receiver(store).handle(body, self._headers(body), URL)
+        assert (result.status, result.outcome) == (200, "queued")
+        assert [q.event.work_order_id for q in store.events.values()] == [700702]
 
     def test_signed_garbage_is_400(self):
         store = MemoryStore()

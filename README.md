@@ -1,6 +1,7 @@
 # mx-teams-feed
 
-When a MaintainX **work request is approved**, post one message in that store's Microsoft Teams
+When a MaintainX **work request is approved**, or a technician **creates a work order directly**
+in MaintainX (not preventive or recurring work), post one message in that store's Microsoft Teams
 **Maintenance** channel, then keep it current: the root post is **edited** to show the current
 status ("as of" a date and time) and the poster **replies** in the thread for status, assignment,
 priority, due-date, overdue and deletion changes. Store staff reply under the post, so each
@@ -105,6 +106,7 @@ Create one subscription per type, all pointing at the host route:
 | `WORK_ORDER_CHANGE` | `oneOfProperties: ["ASSIGNEES","PRIORITY","DUE_DATE","TITLE","DESCRIPTION","LOCATION"]` |
 | `WORK_ORDER_OVERDUE` | — |
 | `WORK_ORDER_DELETE` | — |
+| `NEW_WORK_ORDER` | — (only needed to post directly created work orders) |
 
 Store each returned `secret` (the receiver tries every configured secret) and each `id` (pass
 them to `reconcile(subscription_ids=…)` so a silently deleted subscription raises an issue).
@@ -134,11 +136,20 @@ them to `reconcile(subscription_ids=…)` so a silently deleted subscription rai
   "Canceled", so a completion noticed by another event waits for the status event (seconds
   behind) instead of risking "Done" for a cancellation; the nightly refresh catches up if the
   status event never comes.
+- **Directly created work orders are posted too.** A `NEW_WORK_ORDER` for a work order that has
+  no requester and no approved request pointing at it gets its own root post (no "Requested by"
+  line; the work order's own photos). Preventive (`type: PREVENTIVE`) and recurring
+  (`recurrenceInfo`) work orders are never posted. A work order made from a request is left to
+  the approval event, which posts it with the requester and the request's photos; both paths
+  claim by work order id, so whichever runs second answers `duplicate`. Hosts can skip more
+  with `FeedEngine(direct_filter=…)`: it gets the raw work order and returns a reason to skip
+  (`ignored:<reason>`) or `None`; an exception retries the event rather than posting.
 - **A post that can't happen is retired, not retried forever.** If a work order closes, is
   deleted or loses its channel before its first post goes out, the claim is abandoned.
 - **Nightly `reconcile()`** keeps the refresh token warm, checks the subscriptions, reports
-  work orders stuck unposted, backfills open approved requests from the last 7 days that have no
-  post (lost webhooks, newly enabled sites — never older history) and re-checks open posts for
+  work orders stuck unposted, backfills open approved requests and open, unscheduled directly created
+  work orders from the last 7 days that have no post (lost webhooks, newly enabled sites — never
+  older history; a failure to list work orders is reported as an issue) and re-checks open posts for
   missed changes.
 - **No personal data stored or logged beyond what the post shows.** Inbox rows keep only ids and
   statuses — no payload bodies, emails or file URLs. Logs carry ids only.

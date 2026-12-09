@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable
-from datetime import datetime, timedelta
+from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
@@ -53,19 +53,35 @@ class MaintainXClient:
     def list_work_requests(
         self, statuses: Iterable[str], limit: int = 100, max_pages: int = 10
     ) -> list[dict[str, Any]]:
-        statuses = list(statuses)
-        results: list[dict[str, Any]] = []
-        cursor = None
-        for _ in range(max_pages):
-            query: dict[str, Any] = {"statuses": statuses, "limit": limit}
-            if cursor:
-                query["cursor"] = cursor
-            data = self._get("/workrequests", query)
-            results.extend(data.get("workRequests") or [])
-            cursor = data.get("nextCursor")
-            if not cursor:
-                break
-        return results
+        query: dict[str, Any] = {"statuses": list(statuses), "limit": limit}
+        return list(self._pages("/workrequests", "workRequests", query, max_pages))
+
+    def find_request_for_work_order(
+        self, work_order_id: int, location_id: int | None = None, max_pages: int = 10
+    ) -> dict[str, Any] | None:
+        """The approved work request that became this work order, or None. A work order has no
+        link back to its request; only the request's workOrderId links them."""
+        query: dict[str, Any] = {"statuses": ["APPROVED"], "limit": 100}
+        if location_id is not None:
+            query["locations"] = [location_id]
+        for request in self._pages("/workrequests", "workRequests", query, max_pages):
+            linked = request.get("workOrderId")
+            if linked is not None and str(linked) == str(work_order_id):
+                return request
+        return None
+
+    def list_work_orders(
+        self, created_after: datetime, limit: int = 100, max_pages: int = 10
+    ) -> list[dict[str, Any]]:
+        """Work orders created at or after `created_after` (any status)."""
+        if created_after.tzinfo is None:
+            created_after = created_after.replace(tzinfo=UTC)
+        since = created_after.astimezone(UTC).isoformat(timespec="seconds")
+        query: dict[str, Any] = {
+            "createdAt[gte]": since.replace("+00:00", "Z"),
+            "limit": limit,
+        }
+        return list(self._pages("/workorders", "workOrders", query, max_pages))
 
     def get_subscription(self, subscription_id: int) -> dict[str, Any] | None:
         try:
@@ -97,6 +113,21 @@ class MaintainXClient:
         return response.body, mime.strip()
 
     # --- plumbing ----------------------------------------------------------------------
+
+    def _pages(
+        self, path: str, key: str, query: dict[str, Any], max_pages: int
+    ) -> Iterator[dict[str, Any]]:
+        """Yield a list endpoint's items page by page, following nextCursor."""
+        cursor = None
+        for _ in range(max_pages):
+            page = dict(query)
+            if cursor:
+                page["cursor"] = cursor
+            data = self._get(path, page)
+            yield from data.get(key) or []
+            cursor = data.get("nextCursor")
+            if not cursor:
+                return
 
     def _get(self, path: str, query: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._request("GET", path, query=query)

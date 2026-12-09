@@ -778,3 +778,276 @@ class TestSummaryFormat:
         h.run()
         assert h.root()["subject"] == "Vacuum 3 hose split"
         assert "<b>Status:</b> Open <i>" in h.root()["html"]
+
+
+DIRECT_ID = 700702
+DIRECT_WORK_ORDER = {
+    "id": DIRECT_ID,
+    "sequentialId": 5053,
+    "title": "Conveyor roller squeaking",
+    "description": "Found on the morning walk",
+    "status": "OPEN",
+    "type": "REACTIVE",
+    "recurrenceInfo": None,
+    "requesterId": None,
+    "creatorId": 500501,
+    "priority": "MEDIUM",
+    "dueDate": None,
+    "assigneeIds": [],
+    "locationId": SPRINGFIELD,
+    "location": {"id": SPRINGFIELD, "name": "Springfield"},
+    "createdAt": "2026-10-30T18:00:00.000Z",
+    "attachments": [{"url": f"{S3}/c.jpg?sig=3", "mimeType": "image/jpeg"}],
+}
+
+
+def _direct_harness(**config):
+    h = Harness(**config)
+    h.mx.work_orders[DIRECT_ID] = copy.deepcopy(DIRECT_WORK_ORDER)
+    return h
+
+
+def _new_work_order(h, work_order_id=DIRECT_ID):
+    return h.deliver(
+        events.NEW_WORK_ORDER, work_order_id=work_order_id, occurred_at="2026-10-30T18:00:00Z"
+    )
+
+
+@pytest.fixture
+def d():
+    return _direct_harness()
+
+
+class TestDirectWorkOrders:
+    def test_direct_work_order_posts_once_without_a_requester(self, d):
+        _new_work_order(d)
+        assert d.run().outcomes == ["posted"]
+        assert len(d.graph.posts) == 1
+        root = d.graph.messages[d.store.get_post(DIRECT_ID).message_id]
+        assert root["subject"] == "Conveyor roller squeaking"
+        assert "WO #5053" in root["html"]
+        assert "Requested by" not in root["html"]
+        assert [i.temp_id for i in d.graph.posts[0]["images"]] == ["1"]  # the WO's own photo
+        record = d.store.get_post(DIRECT_ID)
+        assert record.state == ACTIVE and record.request_id is None and record.requester is None
+        _new_work_order(d)
+        assert d.run().outcomes == ["duplicate"]
+        assert len(d.graph.posts) == 1
+
+    def test_direct_post_then_updates_like_any_other(self, d):
+        _new_work_order(d)
+        d.run()
+        d.mx.work_orders[DIRECT_ID]["status"] = "IN_PROGRESS"
+        d.deliver(
+            events.WORK_ORDER_STATUS_CHANGE,
+            work_order_id=DIRECT_ID,
+            old_status="OPEN",
+            new_status="IN_PROGRESS",
+            user_id=500501,
+        )
+        assert d.run().outcomes[0].startswith("updated:")
+
+    def test_preventive_work_order_is_skipped(self, d):
+        d.mx.work_orders[DIRECT_ID]["type"] = "PREVENTIVE"
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:scheduled"]
+        assert d.graph.posts == [] and d.store.get_post(DIRECT_ID) is None
+
+    def test_recurring_work_order_is_skipped(self, d):
+        d.mx.work_orders[DIRECT_ID]["recurrenceInfo"] = {"frequency": "WEEKLY"}
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:scheduled"]
+        assert d.graph.posts == []
+
+    def test_work_order_with_a_requester_is_left_to_the_approval(self, d):
+        d.mx.work_orders[DIRECT_ID]["requesterId"] = 42
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:from request"]
+        assert d.graph.posts == []
+        assert ("find_request_for_work_order", (DIRECT_ID, SPRINGFIELD)) not in d.mx.calls
+
+    def test_work_order_linked_from_a_request_is_left_to_the_approval(self, h):
+        # WORK_ORDER has no requesterId; only the request's workOrderId links them.
+        _new_work_order(h, WO_ID)
+        assert h.run().outcomes == ["ignored:from request"]
+        assert ("find_request_for_work_order", (WO_ID, SPRINGFIELD)) in h.mx.calls
+        assert h.graph.posts == [] and h.post() is None
+
+    def test_new_work_order_then_approval_posts_once(self, h):
+        _new_work_order(h, WO_ID)
+        h.approve()
+        assert h.run().outcomes == ["ignored:from request", "posted"]
+        assert len(h.graph.posts) == 1
+        assert "Requested by Jane Doe" in h.root()["html"]
+
+    def test_approval_then_new_work_order_posts_once(self, h):
+        h.approve()
+        _new_work_order(h, WO_ID)
+        assert h.run().outcomes == ["posted", "duplicate"]
+        assert len(h.graph.posts) == 1
+
+    def test_new_work_order_never_retires_a_claim_its_approval_holds(self, h):
+        h.approve()
+        h.graph.fail_next("post", TransientError("throttled", status=429))
+        h.run()
+        assert h.post().state == CREATING and h.post().request_id == WR_ID
+        event = MxEvent("nwo", events.NEW_WORK_ORDER, work_order_id=WO_ID)
+        assert h.engine.process(event) == "duplicate"
+        assert h.post().state == CREATING
+        h.clock.advance(minutes=2)
+        assert h.run().outcomes == ["posted"]
+        assert len(h.graph.posts) == 1 and h.post().state == ACTIVE
+
+    def test_a_direct_claim_later_found_to_be_a_requests_is_left_for_its_approval(self, h):
+        h.mx.work_requests[WR_ID]["requestStatus"] = "PENDING"  # not linked yet
+        _new_work_order(h, WO_ID)
+        h.graph.fail_next("post", TransientError("throttled", status=429))
+        h.run()
+        assert h.post().state == CREATING and h.post().request_id is None
+        h.mx.work_requests[WR_ID]["requestStatus"] = "APPROVED"
+        event = MxEvent("nwo", events.NEW_WORK_ORDER, work_order_id=WO_ID)
+        assert h.engine.process(event) == "ignored:from request"
+        assert h.post().state == CREATING  # not abandoned
+        h.approve()
+        h.clock.advance(minutes=2)
+        assert "posted" in h.run().outcomes
+        assert len(h.graph.posts) == 1 and h.post().state == ACTIVE
+        assert "Requested by Jane Doe" in h.root()["html"]
+
+    def test_direct_filter_reason_skips_it(self):
+        seen = []
+
+        def direct_filter(work_order):
+            seen.append(work_order["id"])
+            return "equipment damage"
+
+        d = _direct_harness()
+        d.engine._direct_filter = direct_filter
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:equipment damage"]
+        assert seen == [DIRECT_ID] and d.graph.posts == []
+
+    def test_direct_filter_is_not_consulted_for_requests(self, h):
+        h.engine._direct_filter = lambda wo: pytest.fail("consulted for a request")
+        h.approve()
+        assert h.run().outcomes == ["posted"]
+
+    def test_direct_filter_error_retries_and_never_posts(self, d):
+        def direct_filter(work_order):
+            raise RuntimeError("settings unavailable")
+
+        d.engine._direct_filter = direct_filter
+        key = _new_work_order(d)
+        report = d.run()
+        assert report.retried == 1 and report.outcomes == []
+        assert d.graph.posts == []
+        assert d.store.get_event(key).state == PENDING
+        assert "settings unavailable" in d.store.get_event(key).last_error
+
+    def test_direct_filter_passing_posts(self, d):
+        d.engine._direct_filter = lambda wo: None
+        _new_work_order(d)
+        assert d.run().outcomes == ["posted"]
+
+    def test_direct_filter_via_constructor(self, d):
+        engine = FeedEngine(
+            store=d.store,
+            maintainx=d.mx,
+            graph=d.graph,
+            channels=d.channels,
+            clock=d.clock,
+            config=FeedConfig(portal_work_order_url=PORTAL),
+            direct_filter=lambda wo: "not today",
+        )
+        assert engine.process(MxEvent("k", events.NEW_WORK_ORDER, work_order_id=DIRECT_ID)) == (
+            "ignored:not today"
+        )
+
+    def test_without_a_work_order_id_it_is_ignored(self, d):
+        d.deliver(events.NEW_WORK_ORDER)
+        assert d.run().outcomes == ["ignored:no work order"]
+
+    def test_deleted_before_processing_is_ignored(self, d):
+        del d.mx.work_orders[DIRECT_ID]
+        _new_work_order(d)
+        assert d.run().outcomes == ["ignored:work order gone"]
+
+    def test_site_not_enabled_is_unrouted(self, d):
+        d.mx.work_orders[DIRECT_ID]["locationId"] = 100102
+        _new_work_order(d)
+        assert d.run().outcomes == ["unrouted"]
+
+    def test_a_live_new_work_order_is_posted_even_if_already_closed(self, d):
+        d.mx.work_orders[DIRECT_ID]["status"] = "DONE"
+        _new_work_order(d)
+        assert d.run().outcomes == ["posted"]
+
+    def test_uncertain_direct_post_is_recovered_not_duplicated(self, d):
+        _new_work_order(d)
+        d.graph.fail_next("post", TransientError("timeout"), after_commit=True)
+        d.run()
+        assert d.store.get_post(DIRECT_ID).post_attempted_at is not None
+        d.clock.advance(minutes=6)
+        assert d.run().outcomes == ["recovered"]
+        assert len(d.graph.posts) == 1
+        assert d.store.get_post(DIRECT_ID).state == ACTIVE
+
+
+class TestDirectBackfill:
+    def test_backfills_an_eligible_direct_work_order(self, d):
+        report = d.engine.reconcile()
+        assert report.backfilled == 2  # the approved request, and the direct work order
+        assert f"backfill-wo:{DIRECT_ID}:2026-10-30" in d.store.events
+        assert sorted(d.run().outcomes) == ["posted", "posted"]
+        assert len(d.graph.posts) == 2
+
+    def test_backfill_is_once_per_day(self, d):
+        d.engine.reconcile()
+        assert d.engine.reconcile().backfilled == 0
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"type": "PREVENTIVE"},
+            {"recurrenceInfo": {"frequency": "DAILY"}},
+            {"requesterId": 42},
+            {"status": "DONE"},
+            {"status": "CANCELED"},
+            {"createdAt": "2026-09-01T00:00:00.000Z"},
+        ],
+    )
+    def test_ineligible_work_orders_are_not_backfilled(self, d, change):
+        d.mx.work_orders[DIRECT_ID].update(change)
+        d.engine.reconcile()
+        assert not any(k.startswith("backfill-wo:") for k in d.store.events)
+
+    def test_a_requests_work_order_is_left_to_the_request_backfill(self, h):
+        h.mx.work_orders[WO_ID]["createdAt"] = "2026-10-30T19:00:00.000Z"
+        assert h.engine.reconcile().backfilled == 1
+        assert not any(k.startswith("backfill-wo:") for k in h.store.events)
+
+    def test_already_posted_direct_work_order_is_not_backfilled(self, d):
+        _new_work_order(d)
+        d.run()
+        d.engine.reconcile()
+        assert not any(k.startswith("backfill-wo:") for k in d.store.events)
+
+    def test_a_backfilled_work_order_that_closed_meanwhile_is_skipped(self, d):
+        d.engine.reconcile()
+        d.mx.work_orders[DIRECT_ID]["status"] = "DONE"
+        outcomes = d.run().outcomes
+        assert "ignored:closed" in outcomes
+        assert d.store.get_post(DIRECT_ID) is None
+
+    def test_a_listing_failure_is_reported_and_the_refresh_still_runs(self, d):
+        _new_work_order(d)
+        d.run()
+
+        def broken(**_kwargs):
+            raise TransientError("MaintainX GET /workorders: 503", status=503)
+
+        d.mx.list_work_orders = broken
+        report = d.engine.reconcile()
+        assert any("work orders" in issue and "503" in issue for issue in report.issues)
+        assert report.refreshed == 1
+        assert report.backfilled == 1  # the request backfill still ran

@@ -314,7 +314,9 @@ class TestStyledReplies:
         ]
 
     def test_canceled(self):
-        event = _event(events.WORK_ORDER_STATUS_CHANGE, new_status="DONE", new_sub_status="CANCELED")
+        event = _event(
+            events.WORK_ORDER_STATUS_CHANGE, new_status="DONE", new_sub_status="CANCELED"
+        )
         plan = self._styled(replace(BASE, status="DONE"), event)
         assert _texts(plan) == ["<p><b>❌ Canceled</b> <i>(was \U0001F534 Open)</i></p>"]
 

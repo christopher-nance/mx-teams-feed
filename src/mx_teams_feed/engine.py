@@ -1,6 +1,8 @@
-"""The worker: drain the inbox, keep one Teams root post per approved work order current.
+"""The worker: drain the inbox, keep one Teams root post per work order current.
 
-Run `run_once()` on a short interval from exactly one worker process, and `reconcile()` once
+A root post is created for each work order that comes from an approved work request, and for
+each work order created directly in MaintainX that isn't scheduled (preventive or recurring)
+work. Run `run_once()` on a short interval from exactly one worker process, and `reconcile()` once
 a night. Each reply is recorded on the post record (by the change it announces) before the
 next write, so an event retried after a partial failure doesn't repeat what it already sent.
 """
@@ -54,6 +56,12 @@ class MaintainXApi(Protocol):
     def get_work_order(self, work_order_id: int) -> dict[str, Any]: ...
     def get_user(self, user_id: int) -> dict[str, Any]: ...
     def list_work_requests(self, statuses: Iterable[str], limit: int = 100) -> list[dict]: ...
+    def find_request_for_work_order(
+        self, work_order_id: int, location_id: int | None
+    ) -> dict[str, Any] | None: ...
+    def list_work_orders(
+        self, created_after: datetime, limit: int = 100, max_pages: int = 10
+    ) -> list[dict[str, Any]]: ...
     def get_subscription(self, subscription_id: int) -> dict[str, Any] | None: ...
     def download(self, presigned_url: str) -> tuple[bytes, str]: ...
 
@@ -136,7 +144,11 @@ class FeedEngine:
         config: FeedConfig,
         people: PeopleDirectory | None = None,
         images: ImageProcessor | None = None,
+        direct_filter: Callable[[dict[str, Any]], str | None] | None = None,
     ):
+        """`direct_filter` sees each directly created work order (the raw MaintainX record)
+        before it is posted; a non-empty reason skips it as "ignored:<reason>". It is not
+        consulted for work orders that come from a work request."""
         self._store = store
         self._mx = maintainx
         self._graph = graph
@@ -145,6 +157,7 @@ class FeedEngine:
         self._config = config
         self._people = people
         self._images = images
+        self._direct_filter = direct_filter
         self._tz = ZoneInfo(config.timezone)
         self._names: dict[int, str | None] = {}
         self._paused: str | None = None
@@ -240,6 +253,8 @@ class FeedEngine:
             if kind == events.WORK_REQUEST_STATUS_CHANGE and event.new_status != "APPROVED":
                 return "ignored:status"
             return self._create_root(event)
+        if kind in (events.NEW_WORK_ORDER, events.BACKFILL_WORK_ORDER):
+            return self._create_direct(event)
         if kind in (
             events.WORK_ORDER_STATUS_CHANGE,
             events.WORK_ORDER_CHANGE,
@@ -271,6 +286,54 @@ class FeedEngine:
         if event.event_type == events.BACKFILL_APPROVED and snapshot.status in TERMINAL_STATUSES:
             # Finished before we ever posted it; don't post history.
             return self._abandon(record, "ignored:closed")
+        return self._post_root(event, record, snapshot, work_order, request, event.request_id)
+
+    def _create_direct(self, event: MxEvent) -> str:
+        """A work order created directly in MaintainX, not through a work request."""
+        if event.work_order_id is None:
+            return "ignored:no work order"
+        work_order_id = int(event.work_order_id)
+        record = self._store.get_post(work_order_id)
+        if record is not None and record.state != CREATING:
+            return "duplicate"
+        if record is not None and record.request_id is not None:
+            # Claimed by its approval event, which posts it (and retires it if it must).
+            return "duplicate"
+
+        try:
+            work_order = self._mx.get_work_order(work_order_id)
+        except NotFound:
+            return self._abandon(record, "ignored:work order gone")
+        if _is_scheduled(work_order):
+            return self._abandon(record, "ignored:scheduled")
+        # The approval event (or the nightly request backfill) owns a request's work order: it
+        # posts it with the requester and the request's photos. An earlier direct claim is left
+        # in place, not abandoned: the approval path adopts a "creating" claim and posts it,
+        # whereas an abandoned one would make it answer "duplicate" and never post.
+        if work_order.get("requesterId") or self._mx.find_request_for_work_order(
+            work_order_id, work_order.get("locationId")
+        ):
+            return "ignored:from request"
+        snapshot = WorkOrderSnapshot.from_api(work_order)
+        if event.event_type == events.BACKFILL_WORK_ORDER and snapshot.status in TERMINAL_STATUSES:
+            return self._abandon(record, "ignored:closed")
+        if self._direct_filter is not None:
+            reason = self._direct_filter(work_order)  # an error retries; never post on a guess
+            if reason:
+                return self._abandon(record, f"ignored:{reason}")
+        return self._post_root(event, record, snapshot, work_order, None, None)
+
+    def _post_root(
+        self,
+        event: MxEvent,
+        record: PostRecord | None,
+        snapshot: WorkOrderSnapshot,
+        work_order: dict[str, Any],
+        request: dict[str, Any] | None,
+        request_id: int | None,
+    ) -> str:
+        """Route, claim and post a work order's root post (shared by both ways one starts)."""
+        work_order_id = snapshot.id
         if snapshot.location_id is None:
             return self._abandon(record, "unrouted:no location")
         target = self._channels.resolve(snapshot.location_id)
@@ -278,14 +341,14 @@ class FeedEngine:
             return self._abandon(record, "unrouted")
 
         if record is None:
-            record = self._claim_post(event, snapshot, target)
+            record = self._claim_post(request_id, snapshot, target)
             if record is None:
                 return "duplicate"
         elif record.post_attempted_at and self._recover_root(record):
             return "recovered"
 
         record.snapshot = snapshot.to_dict()  # what this post is about to show
-        record.requester = self._requester(request)
+        record.requester = self._requester(request) if request is not None else None
         when = render.parse_iso(event.occurred_at) if event.occurred_at else self._clock.now()
         record.status_as_of = when.isoformat()
         prepared = prepare_images(
@@ -322,13 +385,13 @@ class FeedEngine:
         return outcome
 
     def _claim_post(
-        self, event: MxEvent, snapshot: WorkOrderSnapshot, target: ChannelTarget
+        self, request_id: int | None, snapshot: WorkOrderSnapshot, target: ChannelTarget
     ) -> PostRecord | None:
         channel_id = target.channel_id or self._lookup_channel(snapshot.location_id, target)
         now = self._clock.now().isoformat()
         candidate = PostRecord(
             work_order_id=snapshot.id,
-            request_id=event.request_id,
+            request_id=request_id,
             team_id=target.team_id,
             channel_id=channel_id,
             state=CREATING,
@@ -553,8 +616,11 @@ class FeedEngine:
         # create that gave up, or a site that was just enabled. Keys are per day, so an
         # unrouted site is retried tomorrow.
         since = now - timedelta(days=self._config.backfill_days)
+        from_requests: set[int] = set()
         for request in self._mx.list_work_requests(["APPROVED"]):
             work_order_id = request.get("workOrderId")
+            if work_order_id:
+                from_requests.add(int(work_order_id))
             if not work_order_id or not _after(request.get("createdAt"), since):
                 continue
             existing = self._store.get_post(int(work_order_id))
@@ -568,6 +634,7 @@ class FeedEngine:
             )
             if self._store.enqueue(backfill, now):
                 report.backfilled += 1
+        report.backfilled += self._backfill_direct(report, since, from_requests, day)
 
         quiet_cutoff = now - timedelta(days=self._config.refresh_window_days)
         for record in self._store.list_posts([ACTIVE]):
@@ -584,6 +651,46 @@ class FeedEngine:
 
         report.pruned = self._store.prune(now - timedelta(days=self._config.inbox_retention_days))
         return report
+
+    def _backfill_direct(
+        self, report: ReconcileReport, since: datetime, from_requests: set[int], day: str
+    ) -> int:
+        """Recent open, unscheduled work orders created directly in MaintainX with no post.
+        A failure to list them is reported, and the rest of the nightly run goes on."""
+        now = self._clock.now()
+        try:
+            recent = self._mx.list_work_orders(created_after=since)
+        except Exception as exc:
+            log.warning("maintenance feed direct backfill failed: %s", type(exc).__name__)
+            report.issues.append(
+                f"Couldn't list recent MaintainX work orders to backfill: {_describe(exc)}"
+            )
+            return 0
+        enqueued = 0
+        for work_order in recent:
+            if work_order.get("id") is None or not _after(work_order.get("createdAt"), since):
+                continue
+            work_order_id = int(work_order["id"])
+            if (
+                work_order_id in from_requests
+                or work_order.get("requesterId")
+                or _is_scheduled(work_order)
+                or (work_order.get("status") or "OPEN") in TERMINAL_STATUSES
+            ):
+                continue
+            existing = self._store.get_post(work_order_id)
+            if existing is not None and (
+                existing.state != CREATING or existing.request_id is not None
+            ):
+                continue
+            backfill = events.synthetic(
+                f"backfill-wo:{work_order_id}:{day}",
+                events.BACKFILL_WORK_ORDER,
+                work_order_id=work_order_id,
+            )
+            if self._store.enqueue(backfill, now):
+                enqueued += 1
+        return enqueued
 
     # --- helpers -----------------------------------------------------------------------
 
@@ -649,6 +756,11 @@ class FeedEngine:
         if not self._store.save_post(record, expected_version=expected):
             raise ConflictError(f"post record for work order {record.work_order_id} changed")
         record.version = expected + 1
+
+
+def _is_scheduled(work_order: dict[str, Any]) -> bool:
+    """Preventive maintenance and recurring work orders are never posted."""
+    return work_order.get("type") == "PREVENTIVE" or bool(work_order.get("recurrenceInfo"))
 
 
 def _definitely_not_written(exc: Exception) -> bool:

@@ -14,9 +14,13 @@ WORK_ORDER_STATUS_CHANGE = "WORK_ORDER_STATUS_CHANGE"
 WORK_ORDER_CHANGE = "WORK_ORDER_CHANGE"
 WORK_ORDER_OVERDUE = "WORK_ORDER_OVERDUE"
 WORK_ORDER_DELETE = "WORK_ORDER_DELETE"
+# Fired for every new work order: one created directly in MaintainX, and one made by approving
+# a work request (the engine tells them apart and leaves the second to the approval event).
+NEW_WORK_ORDER = "NEW_WORK_ORDER"
 # Synthetic events the nightly reconcile enqueues; never sent by MaintainX.
 BACKFILL_APPROVED = "BACKFILL_APPROVED"
 RECONCILE_WORK_ORDER = "RECONCILE_WORK_ORDER"
+BACKFILL_WORK_ORDER = "BACKFILL_WORK_ORDER"
 
 WEBHOOK_EVENT_TYPES = frozenset(
     {
@@ -25,6 +29,7 @@ WEBHOOK_EVENT_TYPES = frozenset(
         WORK_ORDER_CHANGE,
         WORK_ORDER_OVERDUE,
         WORK_ORDER_DELETE,
+        NEW_WORK_ORDER,
     }
 )
 
@@ -69,7 +74,7 @@ def parse_event(raw_body: bytes) -> MxEvent:
         event_type=payload["eventType"],
         org_id=_int(payload.get("orgId")),
         occurred_at=payload.get("occurredAt"),
-        work_order_id=_int(payload.get("workOrderId")),
+        work_order_id=_work_order_id(payload),
         # WORK_REQUEST_STATUS_CHANGE says requestId; NEW_WORK_REQUEST says workRequestId.
         request_id=_int(payload.get("requestId", payload.get("workRequestId"))),
         user_id=_int(payload.get("userId")),
@@ -82,6 +87,18 @@ def parse_event(raw_body: bytes) -> MxEvent:
 
 def synthetic(key: str, event_type: str, **ids: Any) -> MxEvent:
     return MxEvent(key=key, event_type=event_type, **ids)
+
+
+def _work_order_id(payload: dict[str, Any]) -> int | None:
+    """Top-level workOrderId, else the id of a nested work-order copy (only the id is kept)."""
+    work_order_id = _int(payload.get("workOrderId"))
+    if work_order_id is not None:
+        return work_order_id
+    for nested in ("newWorkOrder", "workOrder"):
+        body = payload.get(nested)
+        if isinstance(body, dict) and _int(body.get("id")) is not None:
+            return _int(body.get("id"))
+    return None
 
 
 def _int(value: Any) -> int | None:

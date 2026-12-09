@@ -157,7 +157,11 @@ def summary_html(view: RootView) -> str:
         parts.append(f"<p>{'  ·  '.join(who)}</p>")
     parts.append(f"<p>🕒 <i>Updated {esc(view.as_of_text)}</i></p>")
     if view.description:
-        parts += [_GAP, "<p><b>Description</b></p>", f"<p>{_description_html(view.description)}</p>"]
+        parts += [
+            _GAP,
+            "<p><b>Description</b></p>",
+            f"<p>{_description_html(view.description)}</p>",
+        ]
     if view.images_html:
         parts += [_GAP, f"<p>{view.images_html}</p>"]
     if view.extra_photos:

@@ -1,4 +1,4 @@
-"""MaintainX work-request approvals -> per-site Microsoft Teams channel posts.
+"""MaintainX work-request approvals and directly created work orders -> per-site Teams posts.
 
 Typical host wiring (see README.md):
 

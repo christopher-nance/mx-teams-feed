@@ -176,6 +176,9 @@ def test_summary_layout_bolds_short_heading_lines_and_escapes_text():
         images_html="", link_url="https://p.example/wo?wo=7", priority="HIGH", location=None,
     )
     html = summary_html(view)
-    assert "Leak &lt;b&gt;here&lt;/b&gt;<br><b>Troubleshooting Attempted:</b><br>Checked: valve, pump" in html
+    assert (
+        "Leak &lt;b&gt;here&lt;/b&gt;<br><b>Troubleshooting Attempted:</b><br>Checked: valve, pump"
+        in html
+    )
     assert "High priority" in html
     assert "\U0001F4CD" not in html and "\U0001F464" not in html  # no location or requester line

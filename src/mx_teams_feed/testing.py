@@ -140,6 +140,37 @@ class FakeMaintainX:
         matches = [r for r in self.work_requests.values() if r.get("requestStatus") in wanted]
         return copy.deepcopy(matches)
 
+    def find_request_for_work_order(
+        self, work_order_id: int, location_id: int | None = None
+    ) -> dict[str, Any] | None:
+        """Like the client: an APPROVED request whose workOrderId matches. A request stored
+        without a locationId matches any location filter."""
+        self.calls.append(("find_request_for_work_order", (work_order_id, location_id)))
+        self._check_credentials()
+        for request in self.work_requests.values():
+            if request.get("requestStatus") != "APPROVED":
+                continue
+            if location_id is not None and request.get("locationId") not in (None, location_id):
+                continue
+            if str(request.get("workOrderId")) == str(work_order_id):
+                return copy.deepcopy(request)
+        return None
+
+    def list_work_orders(
+        self, created_after: datetime, limit: int = 100, max_pages: int = 10
+    ) -> list[dict[str, Any]]:
+        """Work orders whose createdAt is at or after `created_after`; like the server's
+        createdAt[gte] filter, one without a createdAt never matches."""
+        self.calls.append(("list_work_orders", created_after))
+        self._check_credentials()
+        matches = [
+            wo
+            for wo in self.work_orders.values()
+            if wo.get("createdAt")
+            and datetime.fromisoformat(wo["createdAt"].replace("Z", "+00:00")) >= created_after
+        ]
+        return copy.deepcopy(matches)
+
     def get_subscription(self, subscription_id: int) -> dict[str, Any] | None:
         self.calls.append(("get_subscription", subscription_id))
         self._check_credentials()

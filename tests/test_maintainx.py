@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -57,6 +57,68 @@ class TestReads:
             "GET", "/workrequests?", json={"workRequests": [{"id": 1}], "nextCursor": "again"}
         )
         assert len(_client(transport).list_work_requests(["APPROVED"], max_pages=3)) == 3
+
+    def test_find_request_for_work_order_filters_by_status_and_location(self):
+        transport = FakeTransport().add(
+            "GET",
+            "/workrequests?",
+            json={"workRequests": [{"id": 1, "workOrderId": 4}, {"id": 2, "workOrderId": 5}]},
+        )
+        assert _client(transport).find_request_for_work_order(5, 193) == {
+            "id": 2,
+            "workOrderId": 5,
+        }
+        assert transport.requests[0].url == (
+            f"{BASE}/workrequests?statuses=APPROVED&limit=100&locations=193"
+        )
+
+    def test_find_request_for_work_order_without_location_and_no_match(self):
+        transport = FakeTransport().add(
+            "GET", "/workrequests?", json={"workRequests": [{"id": 1, "workOrderId": None}]}
+        )
+        assert _client(transport).find_request_for_work_order(5, None) is None
+        assert transport.requests[0].url == f"{BASE}/workrequests?statuses=APPROVED&limit=100"
+
+    def test_find_request_for_work_order_pages_and_stops_at_the_match(self):
+        transport = (
+            FakeTransport()
+            .add("GET", "cursor=c3", json={"workRequests": [{"id": 3, "workOrderId": 9}]})
+            .add(
+                "GET",
+                "cursor=c2",
+                json={"workRequests": [{"id": 2, "workOrderId": "5"}], "nextCursor": "c3"},
+            )
+            .add(
+                "GET",
+                "/workrequests?",
+                json={"workRequests": [{"id": 1, "workOrderId": 4}], "nextCursor": "c2"},
+            )
+        )
+        assert _client(transport).find_request_for_work_order(5, None)["id"] == 2
+        assert len(transport.requests) == 2
+        assert transport.requests[1].url.endswith("&cursor=c2")
+
+    def test_list_work_orders_filters_by_created_at_in_utc(self):
+        transport = FakeTransport().add(
+            "GET", "/workorders?", json={"workOrders": [{"id": 1}], "nextCursor": None}
+        )
+        since = datetime(2026, 10, 23, 14, 0, tzinfo=timezone(timedelta(hours=-5)))
+        assert _client(transport).list_work_orders(since, limit=50) == [{"id": 1}]
+        assert transport.requests[0].url == (
+            f"{BASE}/workorders?createdAt%5Bgte%5D=2026-10-23T19%3A00%3A00Z&limit=50"
+        )
+
+    def test_list_work_orders_follows_the_cursor_up_to_the_page_cap(self):
+        transport = (
+            FakeTransport()
+            .add("GET", "cursor=c2", json={"workOrders": [{"id": 2}], "nextCursor": None})
+            .add("GET", "/workorders?", json={"workOrders": [{"id": 1}], "nextCursor": "c2"})
+        )
+        assert _client(transport).list_work_orders(NOW) == [{"id": 1}, {"id": 2}]
+        capped = FakeTransport().add(
+            "GET", "/workorders?", json={"workOrders": [{"id": 1}], "nextCursor": "again"}
+        )
+        assert len(_client(capped).list_work_orders(NOW, max_pages=3)) == 3
 
     def test_get_subscription_missing_is_none(self):
         transport = FakeTransport().add("GET", "/subscriptions/9", status=404)
